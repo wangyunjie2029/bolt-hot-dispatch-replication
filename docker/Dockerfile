@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # ---------------------------------------------------------------------------
 # Stage 1: build llvm-bolt from a pinned LLVM mainline commit with the
 #          Hot Dispatch Replication pass applied on top.
@@ -58,6 +57,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /build/bin/llvm-bolt /opt/bolt/bin/llvm-bolt
+# llvm-bolt locates its runtime libraries at <exe>/../lib, so they must ship
+# next to the binary (instrumentation and hugify, respectively).
+COPY --from=builder /build/lib/libbolt_rt_instr.a /opt/bolt/lib/libbolt_rt_instr.a
+COPY --from=builder /build/lib/libbolt_rt_hugify.a /opt/bolt/lib/libbolt_rt_hugify.a
 COPY bench/ /opt/bench/
 COPY scripts/ /opt/scripts/
 COPY docs/ /opt/docs/
@@ -69,6 +72,19 @@ ENV BOLT=/opt/bolt/bin/llvm-bolt \
     WORK=/work
 
 RUN mkdir -p /work && chmod +x /opt/scripts/*.sh /opt/scripts/*.py
+
+# Build-time smoke test: compile -> instrument -> profile -> optimise.  This
+# catches a missing runtime library or a pass that failed to build, instead of
+# failing later inside the user's first run.
+RUN cd /tmp \
+ && clang-18 -O2 -g -fno-pie -no-pie -fcf-protection=none -Wl,-q \
+        -o vm /opt/bench/vm_dispatch.c \
+ && /opt/bolt/bin/llvm-bolt vm -o vm.inst -instrument > /dev/null \
+ && rm -f /tmp/prof.fdata && ./vm.inst 3000 > /dev/null \
+ && cp /tmp/prof.fdata vm.fdata \
+ && /opt/bolt/bin/llvm-bolt vm -o vm.hdr -data=vm.fdata -replicate-hot-dispatch \
+        -reorder-blocks=ext-tsp -split-functions 2>&1 | grep "replicate-hot-dispatch:" \
+ && rm -f /tmp/vm /tmp/vm.inst /tmp/vm.hdr /tmp/vm.fdata /tmp/prof.fdata
 
 WORKDIR /work
 CMD ["bash"]

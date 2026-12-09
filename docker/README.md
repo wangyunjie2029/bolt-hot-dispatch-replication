@@ -9,7 +9,7 @@
 docker build -f docker/Dockerfile -t bolt-hdr .
 ```
 
-- 构建时间：8 核约 40–70 分钟（从 LLVM 源码编译 BOLT，`ninja -j 4` 限制内存）
+- 构建时间：实测约 55 分钟（8 核 16 线程，`ninja -j 4` 限制内存）；首次构建需下载约 200 MB LLVM 源码
 - 峰值内存：约 4 GiB
 - 网络：需要能访问 github.com（拉取固定 commit）
 - 构建末尾会自动校验 `llvm-bolt --help` 中是否存在 `replicate-hot-dispatch`，缺失则构建失败
@@ -29,17 +29,19 @@ docker run --rm -v "$PWD/work:/work" bolt-hdr \
 
 ```
 ==> vm_dispatch
-BOLT-INFO: replicate-hot-dispatch: replicated 8 blocks in 1 functions, added 100 bytes, removed 885000 dynamically executed taken branches
+BOLT-INFO: replicate-hot-dispatch: replicated 8 blocks in 1 functions, added 100 bytes, removed 59000000 dynamically executed taken branches
 ==> sqlite (scan mix, VDBE bound)
-BOLT-INFO: replicate-hot-dispatch: replicated 16 blocks in 1 functions, added 192 bytes, removed 12285610 dynamically executed taken branches
+BOLT-INFO: replicate-hot-dispatch: replicated 16 blocks in 1 functions, added 192 bytes, removed 4715072 dynamically executed taken branches
+==> flat kernel (control: no dispatch, pass must not fire)
+BOLT-INFO: replicate-hot-dispatch: replicated 0 blocks in 0 functions, added 0 bytes, removed 0 dynamically executed taken branches
 ...
 variant            median(s)    min(s)     stdev       speedup vs orig
-orig                  0.5475    0.5326    0.0111                1.000x
-bolt                  0.4741    0.4646    0.0078                1.155x
-bolt+hdr              0.4646    0.4512    0.0091                1.179x
+orig                  0.5655    0.5449    0.0238                1.000x
+bolt                  0.4978    0.4722    0.0183                1.136x
+bolt+hdr              0.4838    0.4640    0.0149                1.169x
 ```
 
-耗时：约 3–5 分钟（不含镜像构建）。
+耗时：约 8 分钟（三组负载 × 17 轮，不含镜像构建；实测 7 分 42 秒）。
 
 ## 3. 只跑冒烟测试
 

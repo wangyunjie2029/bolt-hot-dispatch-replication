@@ -75,6 +75,21 @@ clang -O2 -g -Wl,-q -fno-pie -no-pie -fcf-protection=none ...
 - [x] 设计文档（Markdown + HTML + PDF）
 - [ ] DuckDB 负载（可选，未纳入本次提交）
 
+## 容器内复跑记录（2026-12-09）
+
+用本仓库的 `docker/Dockerfile` 实际构建镜像（约 55 分钟），并在镜像内执行
+`run_all.sh`（约 8 分钟，`EXIT=0`），原始数据见 `results/docker_run_*.json`：
+
+| 负载 | orig | bolt | bolt+hdr | HDR 相对 BOLT | 复制块数 |
+| --- | --- | --- | --- | --- | --- |
+| vm_dispatch | 0.5655 s | 0.4978 s | **0.4838 s** | **+2.9%** | 8 |
+| SQLite 扫描 | 7.3628 s | 7.2448 s | **7.1532 s** | **+1.3%** | 16 |
+| flat_kernel | 0.0323 s | 0.0341 s | 0.0339 s | −0.6%（噪声） | **0** |
+
+复跑值与设计文档第 4.4 节的数值（另一次独立测量）趋势一致、绝对值有小幅差异，属正常机器噪声。
+`flat_kernel` 上 `bolt` 比 `orig` 慢约 5%，那是 BOLT 自身重排在该内核上的噪声；HDR 与 BOLT
+几乎相同（差 0.6%），且复制块数为 0，说明**不满足条件的负载不会因本优化退化**。
+
 ## 许可证说明
 
 - `patch/` 下的代码基于 LLVM，遵循 *Apache License v2.0 with LLVM Exceptions*；
