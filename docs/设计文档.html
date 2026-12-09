@@ -56,49 +56,40 @@ a { color: #0b62c4; text-decoration: none; }
 <p><strong>为什么复制"链"而不是单块</strong>：真实分派点通常不是单独一条间接跳转，而是"取指 → 越界检查 →间接跳转"两三个块（编译器会把跳转表基址提到循环外）。只复制最后一块会丢掉取指与检查，语义错误；复制整条链才成立。</p>
 <h3>2.2 候选判定</h3>
 <ul>
-<li>- Tail：以<strong>带跳转表注解的间接跳转</strong>结尾，不含 call，非 landing pad；</li>
-<li>- 链：从 Tail 向上回溯，前驱满足"单前驱、后继数 ≤ 2、边指向当前块、同 fragment"，最多 8 块；</li>
-<li>- Head：扇入 ≥ <code>-replicate-hot-dispatch-min-fanin</code>（默认 8），执行次数 ≥</li>
-</ul>
-<p><code>-replicate-hot-dispatch-min-exec-count</code>（默认 100000）；</p>
-<ul>
-<li>- 链总字节数 ≤ <code>-replicate-hot-dispatch-max-chain-bytes</code>（默认 48）。</li>
+<li>Tail：以<strong>带跳转表注解的间接跳转</strong>结尾，不含 call，非 landing pad；</li>
+<li>链：从 Tail 向上回溯，前驱满足"单前驱、后继数 ≤ 2、边指向当前块、同 fragment"，最多 8 块；</li>
+<li>Head：扇入 ≥ <code>-replicate-hot-dispatch-min-fanin</code>（默认 8），执行次数 ≥ <code>-replicate-hot-dispatch-min-exec-count</code>（默认 100000）；</li>
+<li>链总字节数 ≤ <code>-replicate-hot-dispatch-max-chain-bytes</code>（默认 48）。</li>
 </ul>
 <h3>2.3 前驱筛选与排序</h3>
 <p>P 必须是 Head 的<strong>无条件跳转</strong>前驱（<code>succ_size()==1</code>）、非 cold、非 landing pad、同 fragment，且边计数 ≥ <code>-replicate-hot-dispatch-min-edge-count</code>（默认 10000）。候选按边计数降序，优先复制最热的边；已经是布局相邻（天然 fall-through）的跳过。</p>
 <h3>2.4 预算</h3>
 <ul>
-<li>- <code>-replicate-hot-dispatch-max-copies</code>（默认 8）：每函数最多副本数；</li>
-<li>- <code>-replicate-hot-dispatch-max-bytes</code>（默认 512）：每函数最多新增字节。</li>
+<li><code>-replicate-hot-dispatch-max-copies</code>（默认 8）：每函数最多副本数；</li>
+<li><code>-replicate-hot-dispatch-max-bytes</code>（默认 512）：每函数最多新增字节。</li>
 </ul>
 <h3>2.5 适用性判断（先验）</h3>
 <ul>
-<li>- <strong>有效</strong>：分派链短、扇入大、分派频率高——字节码解释器、表达式求值器、VDBE。</li>
-<li>- <strong>无效</strong>：向量化/直线型代码、分派仅占很小比例的通用查询；复制只增加代码体积。</li>
+<li><strong>有效</strong>：分派链短、扇入大、分派频率高——字节码解释器、表达式求值器、VDBE。</li>
+<li><strong>无效</strong>：向量化/直线型代码、分派仅占很小比例的通用查询；复制只增加代码体积。</li>
 </ul>
 <h2>3. 实现</h2>
 <h3>3.1 流水线位置</h3>
 <p>新 pass <code>ReplicateHotDispatch</code> 注册在 <code>ReorderBasicBlocks</code> <strong>之后</strong>、<code>EliminateUnreachableBlocks</code>之前。位置是设计的一部分：重排已完成，副本插入后可直接紧随前驱，不必依赖 ext-tsp 再排一轮。</p>
 <h3>3.2 关键 API</h3>
 <ul>
-<li>- <code>BinaryFunction::createBasicBlock()</code> + <code>addInstructions()</code>：创建副本，跳转表注解随指令复制，</li>
-</ul>
-<p>副本与原块<strong>共享同一张跳转表</strong>（不新建表）；</p>
-<ul>
-<li>- <code>BinaryFunction::insertBasicBlocks(Pred, ...)</code>：把副本按链序插到前驱之后，同步更新布局、</li>
-</ul>
-<p>CFI 与 landing pad；</p>
-<ul>
-<li>- <code>removeSuccessor()</code> / <code>addSuccessor()</code>：把 P→Head 改为 P→Head′，并把链内边重定向到副本；</li>
-<li>- 分支指令不手工改写，后续 <code>FixupBranches</code> 依据 CFG 重新生成，相邻即 fall-through。</li>
+<li><code>BinaryFunction::createBasicBlock()</code> + <code>addInstructions()</code>：创建副本，跳转表注解随指令复制， 副本与原块<strong>共享同一张跳转表</strong>（不新建表）；</li>
+<li><code>BinaryFunction::insertBasicBlocks(Pred, ...)</code>：把副本按链序插到前驱之后，同步更新布局、 CFI 与 landing pad；</li>
+<li><code>removeSuccessor()</code> / <code>addSuccessor()</code>：把 P→Head 改为 P→Head′，并把链内边重定向到副本；</li>
+<li>分支指令不手工改写，后续 <code>FixupBranches</code> 依据 CFG 重新生成，相邻即 fall-through。</li>
 </ul>
 <h3>3.3 正确性</h3>
 <ol>
-<li>1. 只复制"以跳转表间接跳转结尾、不含 call、非 landing pad"的块；</li>
-<li>2. 副本后继与边计数从原块复制，链内边计数保持一致；</li>
-<li>3. 原链各块执行计数减去迁移走的份额；</li>
-<li>4. 选项默认 <code>false</code>，关闭时 pass 立即返回，二进制与主线完全一致；</li>
-<li>5. 无 profile、非 simple、无跳转表的函数一律不动。</li>
+<li>只复制"以跳转表间接跳转结尾、不含 call、非 landing pad"的块；</li>
+<li>副本后继与边计数从原块复制，链内边计数保持一致；</li>
+<li>原链各块执行计数减去迁移走的份额；</li>
+<li>选项默认 <code>false</code>，关闭时 pass 立即返回，二进制与主线完全一致；</li>
+<li>无 profile、非 simple、无跳转表的函数一律不动。</li>
 </ol>
 <h3>3.4 统计输出</h3>
 <pre><code>BOLT-INFO: replicate-hot-dispatch: replicated 16 blocks in 1 functions,
@@ -108,14 +99,10 @@ added 192 bytes, removed 12285610 dynamically executed taken branches</code></pr
 <p>Ubuntu 24.04 容器（Docker Desktop / WSL2），16 vCPU / 8 GiB；clang 18.1；BOLT 自建Release 版（X86-only，LLVM 24.0.0git）。</p>
 <p>工作负载统一用 <code>-O2 -g -Wl,-q -fno-pie -no-pie -fcf-protection=none</code> 编译：</p>
 <ul>
-<li>- <code>-Wl,-q</code>：保留重定位，BOLT 才能改写；</li>
-<li>- <code>-fno-pie -no-pie</code>：把 PIC 跳转表变成绝对地址表。<strong>实测发现</strong>：PIE 下编译器会把跳转表基址</li>
+<li><code>-Wl,-q</code>：保留重定位，BOLT 才能改写；</li>
+<li><code>-fno-pie -no-pie</code>：把 PIC 跳转表变成绝对地址表。<strong>实测发现</strong>：PIE 下编译器会把跳转表基址 提到循环外，BOLT 的 <code>analyzeIndirectBranch</code> 无法回溯该基址，整个函数被判为非 simple 而拒绝 优化——这是 BOLT 对 GCC/clang PIE 分派循环的一个已知盲区，也是本实验必须关掉 PIE 的原因；</li>
+<li><code>-fcf-protection=none</code>：避免 <code>notrack</code> 前缀干扰间接跳转识别。 profile 用 BOLT instrumentation（<code>-instrument</code> → 运行 → <code>.fdata</code>），是精确块/边计数，不是采样。</li>
 </ul>
-<p>提到循环外，BOLT 的 <code>analyzeIndirectBranch</code> 无法回溯该基址，整个函数被判为非 simple 而拒绝优化——这是 BOLT 对 GCC/clang PIE 分派循环的一个已知盲区，也是本实验必须关掉 PIE 的原因；</p>
-<ul>
-<li>- <code>-fcf-protection=none</code>：避免 <code>notrack</code> 前缀干扰间接跳转识别。</li>
-</ul>
-<p>profile 用 BOLT instrumentation（<code>-instrument</code> → 运行 → <code>.fdata</code>），是精确块/边计数，不是采样。</p>
 <h3>4.2 负载与对照</h3>
 <table><thead><tr><th>负载</th><th>说明</th><th>作用</th></tr></thead><tbody>
 <tr><td><code>vm_dispatch</code></td><td>自建寄存器字节码 VM，26 条指令循环，switch 分派</td><td>分派密集，预期受益</td></tr>
@@ -153,20 +140,11 @@ added 192 bytes, removed 12285610 dynamically executed taken branches</code></pr
 <p>结论：<strong>HDR 的收益上界由"分派次数 × 单次 taken 分支成本"决定</strong>，它不是一个"通用加速"手段，而是针对分派循环的定向优化。</p>
 <h2>5. 局限性</h2>
 <ol>
-<li>1. <strong>收益天花板低</strong>：现代 CPU 对 taken 直接跳转预测极准，单次成本 &lt;1 周期，因此只在分派密集</li>
-</ol>
-<p>的代码上有意义；通用数据库负载上通常 &lt;1%。</p>
-<ol>
-<li>2. <strong>依赖 BOLT 能分析该函数</strong>：PIE + 循环外提跳转表基址会让 BOLT 放弃整个函数（见 4.1），</li>
-</ol>
-<p>这类二进制上 HDR 无法生效；本实验通过 <code>-no-pie</code> 规避，但没有从根上修复 BOLT 的分析能力。</p>
-<ol>
-<li>3. <strong>代码体积增加</strong>：每个副本 +链长度字节；预算参数控制不当会加剧 I-cache 压力。</li>
-<li>4. <strong>只处理无条件前驱</strong>：条件分支进入分派块的场景未覆盖（此时 fall-through 已被占用的概率低，</li>
-</ol>
-<p>收益也低）。</p>
-<ol>
-<li>5. <strong>profile 敏感</strong>：边计数偏差会复制并不热的边；本实验用 instrumentation 精确计数规避。</li>
+<li><strong>收益天花板低</strong>：现代 CPU 对 taken 直接跳转预测极准，单次成本 &lt;1 周期，因此只在分派密集 的代码上有意义；通用数据库负载上通常 &lt;1%。</li>
+<li><strong>依赖 BOLT 能分析该函数</strong>：PIE + 循环外提跳转表基址会让 BOLT 放弃整个函数（见 4.1）， 这类二进制上 HDR 无法生效；本实验通过 <code>-no-pie</code> 规避，但没有从根上修复 BOLT 的分析能力。</li>
+<li><strong>代码体积增加</strong>：每个副本 +链长度字节；预算参数控制不当会加剧 I-cache 压力。</li>
+<li><strong>只处理无条件前驱</strong>：条件分支进入分派块的场景未覆盖（此时 fall-through 已被占用的概率低， 收益也低）。</li>
+<li><strong>profile 敏感</strong>：边计数偏差会复制并不热的边；本实验用 instrumentation 精确计数规避。</li>
 </ol>
 <h2>6. 复现</h2>
 <pre><code>docker build -f docker/Dockerfile -t bolt-hdr .

@@ -107,7 +107,7 @@ def convert(md: str) -> str:
                 close_lists()
                 out.append("<ul>")
                 in_ul = True
-            out.append(f"<li>{inline(re.sub(r'^-\\s+', '', line))}</li>")
+            out.append(f"<li>{inline(re.sub(r"^-\s+", "", line))}</li>")
             i += 1
             continue
         if re.match(r"^\d+\.\s+", line):
@@ -115,7 +115,17 @@ def convert(md: str) -> str:
                 close_lists()
                 out.append("<ol>")
                 in_ol = True
-            out.append(f"<li>{inline(re.sub(r'^\\d+\\.\\s+', '', line))}</li>")
+            out.append(f"<li>{inline(re.sub(r"^\d+\.\s+", "", line))}</li>")
+            i += 1
+            continue
+
+        # A plain line right after a list item is a "lazy" continuation of
+        # that item (wrapped Markdown), not a new paragraph.
+        if (in_ul or in_ol) and out and out[-1].endswith("</li>"):
+            if not line.strip():
+                i += 1
+                continue
+            out[-1] = out[-1][:-5] + " " + inline(line.strip()) + "</li>"
             i += 1
             continue
 
@@ -136,7 +146,12 @@ def convert(md: str) -> str:
         out.append("<p>" + inline("".join(buf)) + "</p>")
 
     close_lists()
-    return "\n".join(out)
+    body = "\n".join(out)
+    # Markdown "loose" lists produce adjacent <ol>/<ul>; merge them so that
+    # numbering stays continuous and bullets share one block.
+    body = re.sub(r"</ol>\s*<ol>", "", body)
+    body = re.sub(r"</ul>\s*<ul>", "", body)
+    return body
 
 
 CSS = """
@@ -179,7 +194,7 @@ def main() -> int:
     doc = ("<!DOCTYPE html>\n<html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
            f"<title>{html.escape(src)}</title><style>{CSS}</style></head>"
            f"<body>{body}</body></html>")
-    open(dst, "w", encoding="utf-8").write(doc)
+    open(dst, "w", encoding="utf-8", newline="\n").write(doc)
     print(f"wrote {dst}")
     return 0
 
