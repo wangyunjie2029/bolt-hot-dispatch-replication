@@ -32,14 +32,25 @@ work/bolt-src/                BOLT 源码副本（便于检索，可删）
 
 ## 快速开始
 
-```bash
-# 1) 构建镜像（8 核约 40-70 分钟；需能访问 github.com）
-docker build -f docker/Dockerfile -t bolt-hdr .
+**方式 A：直接拉已构建好的镜像（推荐，秒级）**
 
-# 2) 一键复现（约 3-5 分钟，结果写入 work/*.json）
+```bash
+docker pull yunjiewang2029/bolt-hdr:latest
+mkdir -p work
+docker run --rm -v "$PWD/work:/work" yunjiewang2029/bolt-hdr:latest \
+    bash /opt/scripts/run_all.sh /work
+```
+
+**方式 B：从源码构建（约 55 分钟，需能访问 github.com）**
+
+```bash
+docker build -f docker/Dockerfile -t bolt-hdr .
 mkdir -p work
 docker run --rm -v "$PWD/work:/work" bolt-hdr bash /opt/scripts/run_all.sh /work
 ```
+
+镜像标签：`yunjiewang2029/bolt-hdr:latest` 与 `yunjiewang2029/bolt-hdr:llvm-88658a4`（同一 digest，
+后者对应固定的 LLVM commit）。一键复现约 8 分钟，结果写入 `work/*.json`。
 
 镜像内已包含 `llvm-bolt`（`/opt/bolt/bin/llvm-bolt`）、三组负载与全部脚本；详细说明见
 `docker/README.md`。

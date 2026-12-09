@@ -2,7 +2,16 @@
 
 镜像内含：`llvm-bolt`（带 `-replicate-hot-dispatch`）、三组测试负载、一键复现脚本、设计文档。
 
-## 1. 构建
+## 0. 直接拉取（免构建）
+
+```bash
+docker pull yunjiewang2029/bolt-hdr:latest
+```
+
+镜像已包含 llvm-bolt（含 HDR）、三组负载与全部脚本；构建过程的冒烟测试已在镜像构建时通过。
+两个标签 `:latest` 与 `:llvm-88658a4` 指向同一 digest。
+
+## 1. 从源码构建
 
 ```bash
 # 在仓库根目录执行
