@@ -67,6 +67,7 @@ profile vm_dispatch vm_dispatch sh -c "./vm_dispatch.inst 200000"
 build_variants vm_dispatch vm_dispatch.fdata vm_dispatch
 
 echo "==> sqlite (scan mix, VDBE bound)"
+cp sqlite3 sqlite.orig
 profile sqlite3 sqlite sh -c "./sqlite.inst bench.db < ${BENCH}/scan.sql"
 build_variants sqlite3 sqlite.fdata sqlite
 
@@ -78,6 +79,7 @@ build_variants flat_kernel flat_kernel.fdata flat_kernel
 # ---------------------------------------------------------------------------
 # measure(): interleaved, order-randomised
 # ---------------------------------------------------------------------------
+cp "${BENCH}/scan.sql" ./scan.sql
 cat > run_vm.sh   <<'EOF'
 #!/bin/sh
 exec ./vm_dispatch.orig 200000

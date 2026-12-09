@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>docs/设计文档.md</title><style>
+@page { size: A4; margin: 18mm 16mm; }
+body { font-family: "Microsoft YaHei", "Source Han Sans SC", "PingFang SC",
+       "Noto Sans CJK SC", sans-serif; font-size: 10.5pt; line-height: 1.75;
+       color: #1a1a1a; }
+h1 { font-size: 20pt; margin: 0 0 6pt; letter-spacing: .5pt; }
+h2 { font-size: 14pt; margin: 18pt 0 8pt; padding-bottom: 3pt;
+     border-bottom: 1.5px solid #d0d0d0; page-break-after: avoid; }
+h3 { font-size: 11.5pt; margin: 12pt 0 6pt; color: #222; page-break-after: avoid; }
+p { margin: 5pt 0; text-align: justify; }
+blockquote { margin: 8pt 0; padding: 6pt 10pt; background: #f6f7f9;
+             border-left: 3px solid #9aa4b2; color: #333; font-size: 10pt; }
+code { font-family: "Cascadia Mono", Consolas, "Courier New", monospace;
+       font-size: 9pt; background: #f2f3f5; padding: 0 2px; border-radius: 2px; }
+pre { background: #f7f8fa; border: 1px solid #e3e6ea; border-radius: 4px;
+      padding: 8pt 10pt; overflow-x: auto; page-break-inside: avoid; }
+pre code { background: none; padding: 0; font-size: 8.5pt; line-height: 1.5; }
+table { border-collapse: collapse; width: 100%; margin: 8pt 0;
+        font-size: 9.5pt; page-break-inside: avoid; }
+th, td { border: 1px solid #cfd4da; padding: 4pt 6pt; text-align: left;
+         vertical-align: top; }
+th { background: #eef1f4; font-weight: 600; }
+ul, ol { margin: 5pt 0 5pt 18pt; padding: 0; }
+li { margin: 2pt 0; }
+hr { border: none; border-top: 1px solid #ddd; margin: 14pt 0; }
+a { color: #0b62c4; text-decoration: none; }
+</style></head><body><h1>基于 LLVM BOLT 的热分派链复制优化（Hot Dispatch Replication）</h1>
+<blockquote>大规模数据处理系统 · 课程项目（一） 王赟杰　51295903090　2026-12</blockquote>
+<h2>摘要</h2>
+<p>本文在 LLVM 主线 BOLT（commit <code>88658a47</code>，2026-11-18）上设计并实现了一个新的代码布局优化：<strong>热分派链复制（Hot Dispatch Replication，HDR）</strong>。</p>
+<p>机器码布局有一个结构性约束：<strong>一个基本块在一次布局中只能从唯一一个前驱顺序落入（fall-through）</strong>，其余前驱必须保留一条 taken 分支。解释器、虚拟机、查询引擎的分派点恰恰是典型的高扇入块：每个 case 体都以 <code>jmp dispatch</code> 收尾。BOLT 现有的 <code>ext-tsp</code> 只重排块顺序，最多让一个 case 顺序落入分派块；主线的 <code>-tail-duplication</code> 默认关闭、上限 24 字节，且只处理单后继"尾块"，不覆盖这种高扇入分派场景。</p>
+<p>HDR 依据 profile 选出"小而热"的分派链（取指/越界检查 + 间接跳转），把整条链复制到最热的前驱之后，把 <code>jmp dispatch</code> 变成顺序落入。优化默认关闭，由 <code>-replicate-hot-dispatch</code> 控制，并带有扇入、边计数、链长度、副本数、字节预算等阈值。</p>
+<p>实验表明：在分派密集的字节码 VM 上，HDR 在 BOLT 基础上再提速 <strong>2.0%</strong>（相对原始二进制<strong>17.9%</strong>）；在 SQLite VDBE 主导的扫描负载上约 <strong>1%</strong>；在不含分派结构的直线型内核上<strong>不触发、无回退</strong>。收益的量级与理论一致——一条被正确预测的 taken jmp 在现代 x86 上只需不到一个周期，因此 HDR 的价值集中在"每条被解释指令都要分派一次"的场景。</p>
+<h2>1. 问题描述</h2>
+<h3>1.1 为什么 taken 分支值得消除</h3>
+<p>前端取指每次遇到 taken 分支都要重新定向：消耗 BTB 表项、打断取指流水；而 fall-through 不需要任何跳转指令。BOLT 的 <code>ext-tsp</code> 正是以"最大化 fall-through 边的权重"为目标来重排基本块。</p>
+<h3>1.2 结构性限制：一个块只能有一个 fall-through 前驱</h3>
+<pre><code>   case_0 ──jmp──┐
+   case_1 ──jmp──┤        ┌─────────────────────────┐
+     ...   ──jmp──┼───────▶│ dispatch: cmp; ja; jmp *jt│
+   case_N ──jmp──┘        └─────────────────────────┘</code></pre>
+<p>设分派块扇入为 N、执行 C 次，则任何布局下都有 (N−1)/N 的边是 taken 的：<strong>平均每次分派要执行接近一条 taken 直接跳转</strong>。对解释器而言，这意味着每条被解释的指令都多付一次取指重定向。</p>
+<h3>1.3 BOLT 主线为什么没有解决</h3>
+<table><thead><tr><th>现有机制</th><th>行为</th><th>不足</th></tr></thead><tbody>
+<tr><td><code>-reorder-blocks=ext-tsp</code></td><td>重排块顺序</td><td>不复制代码，受 1.2 限制</td></tr>
+<tr><td><code>-tail-duplication</code></td><td>复制单后继尾块</td><td>默认 <code>none</code>；上限 24B；不针对高扇入分派</td></tr>
+<tr><td><code>-split-functions</code></td><td>冷块拆到 <code>.text.cold</code></td><td>不改变热路径 taken 分支数</td></tr>
+<tr><td><code>-indirect-call-promotion</code></td><td>间接调用去虚化</td><td>针对调用，不针对跳转表分派</td></tr>
+</tbody></table>
+<h2>2. 优化设计</h2>
+<h3>2.1 核心变换</h3>
+<p>对分派链 <code>Head -&gt; ... -&gt; Tail</code>（Tail 以跳转表间接跳转结尾，链上每块单后继），把它整体复制到热前驱 P 之后，并把边 P→Head 重定向到 P→Head′：</p>
+<pre><code>复制前：  P: ... ; jmp Head        Head: ... ; jmp *jt(,%rax,8)
+复制后：  P: ... ; (fall through)  Head′: ... ; jmp *jt(,%rax,8)   ...   Head: ...</code></pre>
+<p><strong>为什么复制"链"而不是单块</strong>：真实分派点通常不是单独一条间接跳转，而是"取指 → 越界检查 →间接跳转"两三个块（编译器会把跳转表基址提到循环外）。只复制最后一块会丢掉取指与检查，语义错误；复制整条链才成立。</p>
+<h3>2.2 候选判定</h3>
+<ul>
+<li>- Tail：以<strong>带跳转表注解的间接跳转</strong>结尾，不含 call，非 landing pad；</li>
+<li>- 链：从 Tail 向上回溯，前驱满足"单前驱、后继数 ≤ 2、边指向当前块、同 fragment"，最多 8 块；</li>
+<li>- Head：扇入 ≥ <code>-replicate-hot-dispatch-min-fanin</code>（默认 8），执行次数 ≥</li>
+</ul>
+<p><code>-replicate-hot-dispatch-min-exec-count</code>（默认 100000）；</p>
+<ul>
+<li>- 链总字节数 ≤ <code>-replicate-hot-dispatch-max-chain-bytes</code>（默认 48）。</li>
+</ul>
+<h3>2.3 前驱筛选与排序</h3>
+<p>P 必须是 Head 的<strong>无条件跳转</strong>前驱（<code>succ_size()==1</code>）、非 cold、非 landing pad、同 fragment，且边计数 ≥ <code>-replicate-hot-dispatch-min-edge-count</code>（默认 10000）。候选按边计数降序，优先复制最热的边；已经是布局相邻（天然 fall-through）的跳过。</p>
+<h3>2.4 预算</h3>
+<ul>
+<li>- <code>-replicate-hot-dispatch-max-copies</code>（默认 8）：每函数最多副本数；</li>
+<li>- <code>-replicate-hot-dispatch-max-bytes</code>（默认 512）：每函数最多新增字节。</li>
+</ul>
+<h3>2.5 适用性判断（先验）</h3>
+<ul>
+<li>- <strong>有效</strong>：分派链短、扇入大、分派频率高——字节码解释器、表达式求值器、VDBE。</li>
+<li>- <strong>无效</strong>：向量化/直线型代码、分派仅占很小比例的通用查询；复制只增加代码体积。</li>
+</ul>
+<h2>3. 实现</h2>
+<h3>3.1 流水线位置</h3>
+<p>新 pass <code>ReplicateHotDispatch</code> 注册在 <code>ReorderBasicBlocks</code> <strong>之后</strong>、<code>EliminateUnreachableBlocks</code>之前。位置是设计的一部分：重排已完成，副本插入后可直接紧随前驱，不必依赖 ext-tsp 再排一轮。</p>
+<h3>3.2 关键 API</h3>
+<ul>
+<li>- <code>BinaryFunction::createBasicBlock()</code> + <code>addInstructions()</code>：创建副本，跳转表注解随指令复制，</li>
+</ul>
+<p>副本与原块<strong>共享同一张跳转表</strong>（不新建表）；</p>
+<ul>
+<li>- <code>BinaryFunction::insertBasicBlocks(Pred, ...)</code>：把副本按链序插到前驱之后，同步更新布局、</li>
+</ul>
+<p>CFI 与 landing pad；</p>
+<ul>
+<li>- <code>removeSuccessor()</code> / <code>addSuccessor()</code>：把 P→Head 改为 P→Head′，并把链内边重定向到副本；</li>
+<li>- 分支指令不手工改写，后续 <code>FixupBranches</code> 依据 CFG 重新生成，相邻即 fall-through。</li>
+</ul>
+<h3>3.3 正确性</h3>
+<ol>
+<li>1. 只复制"以跳转表间接跳转结尾、不含 call、非 landing pad"的块；</li>
+<li>2. 副本后继与边计数从原块复制，链内边计数保持一致；</li>
+<li>3. 原链各块执行计数减去迁移走的份额；</li>
+<li>4. 选项默认 <code>false</code>，关闭时 pass 立即返回，二进制与主线完全一致；</li>
+<li>5. 无 profile、非 simple、无跳转表的函数一律不动。</li>
+</ol>
+<h3>3.4 统计输出</h3>
+<pre><code>BOLT-INFO: replicate-hot-dispatch: replicated 16 blocks in 1 functions,
+added 192 bytes, removed 12285610 dynamically executed taken branches</code></pre>
+<h2>4. 实验</h2>
+<h3>4.1 环境</h3>
+<p>Ubuntu 24.04 容器（Docker Desktop / WSL2），16 vCPU / 8 GiB；clang 18.1；BOLT 自建Release 版（X86-only，LLVM 24.0.0git）。</p>
+<p>工作负载统一用 <code>-O2 -g -Wl,-q -fno-pie -no-pie -fcf-protection=none</code> 编译：</p>
+<ul>
+<li>- <code>-Wl,-q</code>：保留重定位，BOLT 才能改写；</li>
+<li>- <code>-fno-pie -no-pie</code>：把 PIC 跳转表变成绝对地址表。<strong>实测发现</strong>：PIE 下编译器会把跳转表基址</li>
+</ul>
+<p>提到循环外，BOLT 的 <code>analyzeIndirectBranch</code> 无法回溯该基址，整个函数被判为非 simple 而拒绝优化——这是 BOLT 对 GCC/clang PIE 分派循环的一个已知盲区，也是本实验必须关掉 PIE 的原因；</p>
+<ul>
+<li>- <code>-fcf-protection=none</code>：避免 <code>notrack</code> 前缀干扰间接跳转识别。</li>
+</ul>
+<p>profile 用 BOLT instrumentation（<code>-instrument</code> → 运行 → <code>.fdata</code>），是精确块/边计数，不是采样。</p>
+<h3>4.2 负载与对照</h3>
+<table><thead><tr><th>负载</th><th>说明</th><th>作用</th></tr></thead><tbody>
+<tr><td><code>vm_dispatch</code></td><td>自建寄存器字节码 VM，26 条指令循环，switch 分派</td><td>分派密集，预期受益</td></tr>
+<tr><td>SQLite 3.54</td><td>30 万行表，6 条扫描+表达式查询 ×8 遍</td><td>真实 DB，VDBE 分派</td></tr>
+<tr><td><code>flat_kernel</code></td><td>4 路展开的浮点内核，无 switch</td><td>对照：不应触发、不应回退</td></tr>
+</tbody></table>
+<p>对照：<code>orig</code>（原始）/ <code>bolt</code>（默认流水线：ext-tsp + hfsort + split-functions）/ <code>bolt+hdr</code>。</p>
+<h3>4.3 方法</h3>
+<p><code>scripts/compare.py</code>：每轮把各变体<strong>随机顺序</strong>各跑一次，重复 15～21 轮，取中位数；预热 2 轮。这样机器的缓慢漂移对所有变体影响相同。</p>
+<h3>4.4 结果</h3>
+<p><strong>vm_dispatch（n=15）</strong></p>
+<table><thead><tr><th>版本</th><th>中位耗时</th><th>相对 orig</th></tr></thead><tbody>
+<tr><td>orig</td><td>0.5475 s</td><td>1.000×</td></tr>
+<tr><td>bolt</td><td>0.4741 s</td><td>1.155×</td></tr>
+<tr><td><strong>bolt+hdr</strong></td><td><strong>0.4646 s</strong></td><td><strong>1.179×</strong></td></tr>
+</tbody></table>
+<p>HDR 相对 BOLT 再快 <strong>2.0%</strong>；BOLT 日志显示复制 8 块 / +100 B / 消除 88.5 万次动态 taken 跳转。</p>
+<p><strong>SQLite 扫描负载（n=15）</strong></p>
+<table><thead><tr><th>版本</th><th>中位耗时</th><th>相对 orig</th></tr></thead><tbody>
+<tr><td>orig</td><td>2.0625 s</td><td>1.000×</td></tr>
+<tr><td>bolt</td><td>1.9595 s</td><td>1.053×</td></tr>
+<tr><td>bolt+hdr（8 副本）</td><td>1.9632 s</td><td>1.051×</td></tr>
+<tr><td><strong>bolt+hdr（40 副本）</strong></td><td><strong>1.9375 s</strong></td><td><strong>1.065×</strong></td></tr>
+</tbody></table>
+<p>VDBE 分派链扇入 <strong>111</strong>，复制 8 条链时消除 1228 万次、40 条链时 1468 万次动态 taken 跳转。默认 8 副本的收益与 BOLT 持平（在噪声内），放大到 40 副本后相对 BOLT 约 <strong>+1.1%</strong>。通用查询混合负载（含连接、排序、窗口函数，results/sql_final.json）上收益被摊薄到 +0.3%（8 副本），40 副本时为 −0.8%——分派只占执行时间一小部分时，复制带来的代码膨胀开始盖过收益，这也印证了第 5 节的适用性判断。</p>
+<p><strong>flat_kernel（对照，n=13）</strong></p>
+<table><thead><tr><th>版本</th><th>中位耗时</th><th>复制块数</th></tr></thead><tbody>
+<tr><td>orig</td><td>0.0289 s</td><td>—</td></tr>
+<tr><td>bolt</td><td>0.0295 s</td><td>—</td></tr>
+<tr><td>bolt+hdr</td><td>0.0286 s</td><td><strong>0</strong></td></tr>
+</tbody></table>
+<p>pass 报 <code>replicated 0 blocks</code>，差异在 ±2% 噪声内，<strong>没有回退</strong>——满足"不满足优化条件的负载不得退化"的要求。</p>
+<h3>4.5 结果分析</h3>
+<p>理论收益可以估算：SQLite 扫描负载每轮消除约 1200 万次 taken 跳转，按每次 0.5～1 周期计，约 0.6～1.2 亿周期，占 2 秒（约 60 亿周期）的 1%～2%，与实测 1% 一致。VM 基准里分派占比更高（每条 VM 指令一次分派），因此收益接近 2%。</p>
+<p>结论：<strong>HDR 的收益上界由"分派次数 × 单次 taken 分支成本"决定</strong>，它不是一个"通用加速"手段，而是针对分派循环的定向优化。</p>
+<h2>5. 局限性</h2>
+<ol>
+<li>1. <strong>收益天花板低</strong>：现代 CPU 对 taken 直接跳转预测极准，单次成本 &lt;1 周期，因此只在分派密集</li>
+</ol>
+<p>的代码上有意义；通用数据库负载上通常 &lt;1%。</p>
+<ol>
+<li>2. <strong>依赖 BOLT 能分析该函数</strong>：PIE + 循环外提跳转表基址会让 BOLT 放弃整个函数（见 4.1），</li>
+</ol>
+<p>这类二进制上 HDR 无法生效；本实验通过 <code>-no-pie</code> 规避，但没有从根上修复 BOLT 的分析能力。</p>
+<ol>
+<li>3. <strong>代码体积增加</strong>：每个副本 +链长度字节；预算参数控制不当会加剧 I-cache 压力。</li>
+<li>4. <strong>只处理无条件前驱</strong>：条件分支进入分派块的场景未覆盖（此时 fall-through 已被占用的概率低，</li>
+</ol>
+<p>收益也低）。</p>
+<ol>
+<li>5. <strong>profile 敏感</strong>：边计数偏差会复制并不热的边；本实验用 instrumentation 精确计数规避。</li>
+</ol>
+<h2>6. 复现</h2>
+<pre><code>docker build -f docker/Dockerfile -t bolt-hdr .
+docker run --rm -it -v $PWD/work:/work bolt-hdr
+# 容器内：
+bash /opt/scripts/run_all.sh /work</code></pre>
+<p>产物：<code>/work/<em>.json</code>（测量原始数据）、<code>/work/</em>_hdr.log</code>（BOLT 统计）、<code>patch/</code>（代码 patch）。</p></body></html>
