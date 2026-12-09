@@ -12,7 +12,7 @@ ARG LLVM_COMMIT=88658a4729f40f3b3bfb86d87d9d460e5098d510
 ARG DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential cmake ninja-build ca-certificates curl \
+        build-essential cmake ninja-build git ca-certificates curl \
         zlib1g-dev libzstd-dev libedit-dev libncurses-dev python3 \
     && rm -rf /var/lib/apt/lists/*
 
